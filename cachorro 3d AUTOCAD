@@ -1,0 +1,385 @@
+;;; ====================================================================
+;;; SALSICHA.LSP  -  Cachorro Dachshund (salsicha) em 3D
+;;; Compativel com AutoCAD 2011 ou superior. Unidades: milimetros.
+;;;
+;;; USO:  APPLOAD -> carregar SALSICHA.LSP -> digitar  SALSICHA
+;;;
+;;; O cachorro e construido no sistema de coordenadas GLOBAL (WCS),
+;;; com as patas apoiadas em Z = 0, olhando para o sentido +X.
+;;; O osso fica atravessado na boca (eixo Y), com as pontas aparecendo
+;;; dos dois lados do focinho.
+;;;
+;;; Tecnicas usadas:
+;;;   - REVOLVE de perfis para corpo, cabeca, focinho, pernas, cauda
+;;;     e osso (elipsoides e formas arredondadas, sem emendas visiveis)
+;;;   - EXTRUDE para as orelhas
+;;;   - UNION para fundir o pelo em um unico solido
+;;;   - SUBTRACT para abrir um sulco no focinho onde o osso encaixa
+;;; Todos os comandos usam o prefixo "_." e funcionam em qualquer idioma
+;;; do AutoCAD (ex.: ESTRUDI, REVOLUCIONAR, UNIAO, SUBTRAI).
+;;; ====================================================================
+
+
+;;; --------------------------------------------------------------------
+;;; FUNCOES UTILITARIAS
+;;; --------------------------------------------------------------------
+
+;; Converte R,G,B em texto aceito pela variavel CECOLOR
+(defun sal-rgb (r g b)
+  (strcat (itoa r) "," (itoa g) "," (itoa b))
+)
+
+;; Cria (se preciso) e ativa uma camada
+(defun sal-layer (nome aci)
+  (if (not (tblsearch "LAYER" nome))
+    (entmake
+      (list '(0 . "LAYER")
+            '(100 . "AcDbSymbolTableRecord")
+            '(100 . "AcDbLayerTableRecord")
+            (cons 2 nome)
+            '(70 . 0)
+            (cons 62 aci)
+            '(6 . "Continuous")
+      )
+    )
+  )
+  (if (tblsearch "LAYER" nome)
+    (setvar "CLAYER" nome)
+  )
+  (princ)
+)
+
+;; Define a cor verdadeira (RGB) dos proximos objetos
+(defun sal-cor (r g b)
+  (setvar "CECOLOR" (sal-rgb r g b))
+  (princ)
+)
+
+;; Adiciona um solido ao conjunto de pelo (para a UNION final)
+(defun sal-fur (e)
+  (ssadd e *sal-ss*)
+  e
+)
+
+;; Restaura as variaveis de sistema alteradas
+(defun sal-restaurar (cmd osm lay col del)
+  (if col (setvar "CECOLOR" col))
+  (if (and lay (tblsearch "LAYER" lay)) (setvar "CLAYER" lay))
+  (if osm (setvar "OSMODE" osm))
+  (if del (setvar "DELOBJ" del))
+  (if cmd (setvar "CMDECHO" cmd))
+  (princ)
+)
+
+
+;;; --------------------------------------------------------------------
+;;; GERADOR DE SOLIDOS DE REVOLUCAO
+;;;
+;;; plane : "XZ" (perfil vertical, plano Y = const)
+;;;         "XY" (perfil horizontal, plano Z = const)
+;;; c     : ponto (x y z) onde o eixo de revolucao comeca
+;;; du,dv : direcao do eixo dentro do plano (vetor unitario)
+;;;         XZ -> (du = componente X, dv = componente Z)
+;;;         XY -> (du = componente X, dv = componente Y)
+;;; pts   : lista de (s . r) ; s = distancia ao longo do eixo,
+;;;         r = raio. O perfil e fechado pelo proprio eixo.
+;;; --------------------------------------------------------------------
+(defun sal-profile (plane c du dv pts / c1 c2 elev ext verts p s r)
+  (if (= plane "XZ")
+    (setq c1 (car c)
+          c2 (caddr c)
+          elev (- (cadr c))
+          ext (list 0.0 -1.0 0.0))
+    (setq c1 (car c)
+          c2 (cadr c)
+          elev (caddr c)
+          ext (list 0.0 0.0 1.0))
+  )
+  (setq verts nil)
+  (foreach p pts
+    (setq s (car p)
+          r (cdr p))
+    (setq verts
+      (append verts
+        (list (cons 10 (list (+ c1 (* s du) (* r (- dv)))
+                             (+ c2 (* s dv) (* r du)))))))
+  )
+  (entmake
+    (append
+      (list '(0 . "LWPOLYLINE")
+            '(100 . "AcDbEntity")
+            '(100 . "AcDbPolyline")
+            (cons 90 (length pts))
+            '(70 . 1)
+            (cons 38 elev))
+      verts
+      (list (cons 210 ext))
+    )
+  )
+  (entlast)
+)
+
+(defun sal-revolve (plane c du dv pts / e a b)
+  (setq e (sal-profile plane c du dv pts))
+  (setq a c)
+  (if (= plane "XZ")
+    (setq b (list (+ (car c) du) (cadr c) (+ (caddr c) dv)))
+    (setq b (list (+ (car c) du) (+ (cadr c) dv) (caddr c)))
+  )
+  (command "_.REVOLVE" e "" a b 360)
+  (entlast)
+)
+
+;; Elipsoide de revolucao: semi-eixo "a" ao longo de X e raio "b"
+;; na secao transversal. Com a = b obtem-se uma esfera.
+(defun sal-ellipsoid (c a b / pts i n th x r)
+  (setq n 24
+        i 0
+        pts nil)
+  (while (<= i n)
+    (setq th (* pi (/ i (float n))))
+    (setq x (- (* a (cos th))))
+    (if (or (= i 0) (= i n))
+      (setq r 0.0)
+      (setq r (* b (sin th)))
+    )
+    (setq pts (cons (cons x r) pts))
+    (setq i (1+ i))
+  )
+  (sal-revolve "XZ" c 1.0 0.0 (reverse pts))
+)
+
+
+;;; --------------------------------------------------------------------
+;;; PERFIL DO CORPO (longo, com peito mais largo e cintura fina)
+;;; --------------------------------------------------------------------
+
+;; Interpolacao suave (cosseno) numa lista de pontos (x . raio)
+(defun sal-interp (x lst / r p1 p2 tt u)
+  (cond
+    ((<= x (car (car lst))) (cdr (car lst)))
+    (T
+      (setq r nil)
+      (while (and (cdr lst) (null r))
+        (setq p1 (car lst)
+              p2 (cadr lst))
+        (if (<= x (car p2))
+          (progn
+            (setq tt (/ (- x (car p1)) (- (car p2) (car p1))))
+            (setq u (/ (- 1.0 (cos (* pi tt))) 2.0))
+            (setq r (+ (cdr p1) (* (- (cdr p2) (cdr p1)) u)))
+          )
+          (setq lst (cdr lst))
+        )
+      )
+      (if r r (cdr (last lst)))
+    )
+  )
+)
+
+;; Gera os pontos (x . raio) do corpo, de X = -250 a X = 180
+(defun sal-body-pts (/ x0 x1 n i x r d pts)
+  (setq x0 -250.0
+        x1 180.0
+        n 44
+        i 0
+        pts nil)
+  (while (<= i n)
+    (setq x (+ x0 (* (- x1 x0) (/ i (float n)))))
+    (if (or (= i 0) (= i n))
+      (setq r 0.0)
+      (progn
+        (setq r (sal-interp x
+                  '((-250 . 48.0) (-170 . 60.0) (-40 . 52.0)
+                    (60 . 58.0) (120 . 66.0) (180 . 60.0))))
+        ;; extremidades arredondadas (45 mm de calota)
+        (setq d (min (- x x0) (- x1 x)))
+        (if (< d 45.0)
+          (setq r (* r (sqrt (max 0.0 (- 1.0 (expt (/ (- 45.0 d) 45.0) 2))))))
+        )
+      )
+    )
+    (setq pts (cons (cons x r) pts))
+    (setq i (1+ i))
+  )
+  (reverse pts)
+)
+
+
+;;; --------------------------------------------------------------------
+;;; OSSO (haste + 4 extremidades arredondadas), atravessado em Y
+;;; --------------------------------------------------------------------
+
+;; Haste cilindrica ao longo de Y (centro em X=382, Z=176)
+(defun sal-haste-osso (r)
+  (sal-revolve "XY" (list 382.0 -78.0 176.0) 0.0 1.0
+    (list (cons 0.0 0.0) (cons 0.0 r) (cons 156.0 r) (cons 156.0 0.0)))
+)
+
+
+;;; --------------------------------------------------------------------
+;;; PARTES DO CACHORRO
+;;; --------------------------------------------------------------------
+
+;; Corpo longo (a "salsicha")
+(defun sal-pelo-corpo ()
+  (sal-fur (sal-revolve "XZ" (list 0.0 0.0 140.0) 1.0 0.0 (sal-body-pts)))
+)
+
+;; Pescoco, cabeca e focinho (focinho recebe sulco para o osso)
+(defun sal-pelo-cabeca (/ focinho cortador)
+  (sal-fur (sal-ellipsoid (list 215.0 0.0 178.0) 70.0 46.0))   ; pescoco
+  (sal-fur (sal-ellipsoid (list 285.0 0.0 200.0) 58.0 40.0))   ; cabeca
+  (setq focinho (sal-ellipsoid (list 345.0 0.0 190.0) 62.0 25.0))
+  (setq cortador (sal-haste-osso 8.0))
+  (command "_.SUBTRACT" focinho "" cortador "")
+  (sal-fur focinho)
+)
+
+;; Uma orelha: contorno no plano XZ, extrudado 18 mm na direcao -Y
+;; ycoord = coordenada Y do plano do contorno
+(defun sal-orelha (ycoord)
+  (entmake
+    (append
+      (list '(0 . "LWPOLYLINE")
+            '(100 . "AcDbEntity")
+            '(100 . "AcDbPolyline")
+            '(90 . 4)
+            '(70 . 1)
+            (cons 38 (- ycoord)))
+      (list (cons 10 (list 243.0 214.0))
+            (cons 10 (list 289.0 214.0))
+            (cons 10 (list 297.0 150.0))
+            (cons 42 -1.0)
+            (cons 10 (list 235.0 150.0))
+            (cons 210 (list 0.0 -1.0 0.0)))
+    )
+  )
+  (command "_.EXTRUDE" (entlast) "" 18.0)
+  (entlast)
+)
+
+(defun sal-pelo-orelhas ()
+  (sal-fur (sal-orelha 44.0))     ; orelha lado +Y  (Y de 26 a 44)
+  (sal-fur (sal-orelha -26.0))    ; orelha lado -Y  (Y de -26 a -44)
+)
+
+;; Cauda fina, afilada e levemente levantada
+(defun sal-pelo-cauda (/ ang)
+  (setq ang (* pi (/ 32.0 180.0)))
+  (sal-fur
+    (sal-revolve "XZ" (list -238.0 0.0 150.0)
+      (- (cos ang)) (sin ang)
+      (list (cons 0.0 0.0) (cons 0.0 11.0) (cons 35.0 9.5)
+            (cons 70.0 7.5) (cons 105.0 5.5) (cons 126.0 3.5)
+            (cons 134.0 0.0)))
+  )
+)
+
+;; Uma perna curta e grossa + pata
+(defun sal-perna (x y)
+  (sal-fur
+    (sal-revolve "XZ" (list x y 20.0) 0.0 1.0
+      (list (cons 0.0 0.0) (cons 0.0 17.0) (cons 35.0 18.5)
+            (cons 75.0 21.0) (cons 120.0 25.0) (cons 120.0 0.0)))
+  )
+  (sal-fur (sal-ellipsoid (list (+ x 9.0) y 19.0) 30.0 19.0))
+)
+
+;; Quatro pernas + ombros e coxas (transicao suave com o corpo)
+(defun sal-pelo-pernas (/ p sy)
+  (foreach p '((105.0 34.0) (105.0 -34.0) (-158.0 34.0) (-158.0 -34.0))
+    (sal-perna (car p) (cadr p))
+  )
+  (foreach sy '(38.0 -38.0)
+    (sal-fur (sal-ellipsoid (list 105.0 sy 118.0) 40.0 28.0))     ; ombro
+  )
+  (foreach sy '(36.0 -36.0)
+    (sal-fur (sal-ellipsoid (list -165.0 sy 115.0) 52.0 34.0))    ; coxa
+  )
+)
+
+;; Nariz preto, olhos escuros e brilho dos olhos
+(defun sal-rosto (/ sg)
+  (sal-layer "SAL_NARIZ" 250)
+  (sal-cor 15 15 15)
+  (sal-ellipsoid (list 402.0 0.0 193.0) 12.0 13.0)
+  (sal-layer "SAL_OLHOS" 250)
+  (foreach sg '(1.0 -1.0)
+    (sal-cor 25 12 8)
+    (sal-ellipsoid (list 315.0 (* sg 32.0) 213.0) 8.0 8.0)
+    (sal-cor 255 255 255)
+    (sal-ellipsoid (list 320.0 (* sg 35.5) 217.5) 2.4 2.4)
+  )
+)
+
+;; Osso branco: haste + 4 extremidades (2 em cada lado)
+(defun sal-osso (/ ss2 sy sz)
+  (sal-layer "SAL_OSSO" 7)
+  (sal-cor 245 245 238)
+  (setq ss2 (ssadd))
+  (ssadd (sal-haste-osso 8.0) ss2)
+  (foreach sy '(78.0 -78.0)
+    (foreach sz '(10.5 -10.5)
+      (ssadd (sal-ellipsoid (list 382.0 sy (+ 176.0 sz)) 15.0 15.0) ss2)
+    )
+  )
+  (command "_.UNION" ss2 "")
+  (princ)
+)
+
+
+;;; --------------------------------------------------------------------
+;;; COMANDO PRINCIPAL:  SALSICHA
+;;; --------------------------------------------------------------------
+(defun c:SALSICHA ( / *error* v-cmd v-osm v-lay v-col v-del)
+
+  (defun *error* (msg)
+    (if (and msg
+             (not (wcmatch (strcase msg) "*CANCEL*,*QUIT*,*EXIT*")))
+      (princ (strcat "\nSALSICHA: erro - " msg))
+    )
+    (sal-restaurar v-cmd v-osm v-lay v-col v-del)
+    (princ)
+  )
+
+  ;; guarda variaveis do sistema
+  (setq v-cmd (getvar "CMDECHO")
+        v-osm (getvar "OSMODE")
+        v-lay (getvar "CLAYER")
+        v-col (getvar "CECOLOR")
+        v-del (getvar "DELOBJ"))
+  (setvar "CMDECHO" 0)
+  (setvar "OSMODE" 0)
+  (setvar "DELOBJ" 1)
+  (command "_.UCS" "_W")
+
+  (princ "\nCriando cachorro Dachshund 3D... aguarde.")
+
+  ;; ---- PELO (marrom-avermelhado), tudo fundido em um solido ----
+  (setq *sal-ss* (ssadd))
+  (sal-layer "SAL_PELO" 30)
+  (sal-cor 150 65 28)
+  (sal-pelo-corpo)
+  (sal-pelo-cabeca)
+  (sal-pelo-orelhas)
+  (sal-pelo-cauda)
+  (sal-pelo-pernas)
+  (command "_.UNION" *sal-ss* "")
+
+  ;; ---- nariz, olhos e osso ----
+  (sal-rosto)
+  (sal-osso)
+
+  ;; ---- visual final ----
+  (command "_.VPOINT" "1,-1,0.8")
+  (command "_.ZOOM" "_E")
+  (command "_.VSCURRENT" "_R")
+
+  (sal-restaurar v-cmd v-osm v-lay v-col v-del)
+  (princ "\nCachorro Salsicha criado! Comprimento aprox. 766 mm, altura aprox. 240 mm.")
+  (princ)
+)
+
+(princ "\nSALSICHA.LSP carregado. Digite SALSICHA para criar o cachorro.")
+(princ)
